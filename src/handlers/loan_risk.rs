@@ -3,7 +3,7 @@
 /// Issue 95 — Extend approve/reject endpoints with decision_reasons
 
 use axum::{
-    extract::{Path, State, Extension},
+    extract::{Path, Query, State, Extension},
     http::StatusCode,
     Json,
 };
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    dtos::loan_risk::DecisionReason,
+    dtos::loan_risk::{AtRiskLoansQuery, DecisionReason},
     handlers::admin_auth::AdminClaims,
     services::loan_risk_service,
     utils::admin_logger::log_admin_action,
@@ -364,5 +364,42 @@ pub async fn get_loan_decision_reasons(
             "decided_at": row.get("decided_at"),
             "admin_remarks": row.get("admin_remarks")
         }
+    })))
+}
+
+// ─── Issue 98: GET /api/admin/loans/at-risk ─────────────────────────────────
+
+/// Admin endpoint: surfaces active (non-defaulted) tenants likely to miss rent
+/// based on early repayment behaviour patterns.
+///
+/// v1 uses a deterministic early-warning heuristic (`v1-rule-based`) so it can
+/// ship immediately; designed to swap in an ML model once sufficient multi-month
+/// repayment history accumulates.
+pub async fn get_at_risk_loans_handler(
+    State(state): State<AppState>,
+    Query(query): Query<AtRiskLoansQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let result = loan_risk_service::get_at_risk_loans(&state.db, &query)
+        .await
+        .map_err(|e| {
+            log::error!("[loan_risk] get_at_risk_loans failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "success": false, "message": e })),
+            )
+        })?;
+
+    Ok(Json(json!({
+        "success": true,
+        "phase": "v1_heuristic_pre_default",
+        "model_version": "v1-rule-based",
+        "ml_upgrade_note": "Later-phase ML model pending sufficient multi-month repayment history.",
+        "summary": {
+            "total_evaluated": result.total_evaluated,
+            "total_flagged": result.total_flagged,
+            "returned_count": result.items.len(),
+            "insufficient_history_count": result.insufficient_history_count,
+        },
+        "data": result.items
     })))
 }

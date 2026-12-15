@@ -105,22 +105,23 @@ pub async fn mark_notification_read(
     let user_id = Uuid::parse_str(&auth.user_id)
         .map_err(|_| ApiError::Unauthorized("Invalid user".to_string()))?;
 
-    // Verify that the notification exists AND belongs to the authenticated user
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM notifications WHERE id = $1")
-        .bind(notification_id)
-        .fetch_optional(&app_state.db)
-        .await
-        .map_err(|e| ApiError::InternalServerError(format!("Database error: {}", e)))?;
+    // Verify that the notification exists, belongs to the authenticated user, and capture type
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT user_id, type FROM notifications WHERE id = $1")
+            .bind(notification_id)
+            .fetch_optional(&app_state.db)
+            .await
+            .map_err(|e| ApiError::InternalServerError(format!("Database error: {}", e)))?;
 
-    match owner {
+    let notification_type = match row {
         None => return Err(ApiError::NotFound("Notification not found".to_string())),
-        Some(owner_id) if owner_id != user_id => {
+        Some((owner_id, _)) if owner_id != user_id => {
             return Err(ApiError::Forbidden(
                 "You do not have permission to modify this notification".to_string(),
             ));
         }
-        _ => {}
-    }
+        Some((_, ntype)) => ntype,
+    };
 
     // Mark as read
     sqlx::query("UPDATE notifications SET is_read = true WHERE id = $1")
@@ -130,6 +131,15 @@ pub async fn mark_notification_read(
         .map_err(|e| {
             ApiError::InternalServerError(format!("Failed to mark notification as read: {}", e))
         })?;
+
+    // Issue 99: best-effort open attribution for payment reminder nudges
+    if notification_type == "payment_reminder" {
+        let _ = crate::services::nudge_service::record_push_open_attribution(
+            &app_state.db,
+            user_id,
+        )
+        .await;
+    }
 
     let response = ApiResponse {
         success: true,

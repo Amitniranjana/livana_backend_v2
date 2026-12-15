@@ -85,27 +85,9 @@ impl DefaultScorer for HeuristicScorer {
     }
 }
 
-// ─── Internal row type (DB → scorer) ────────────────────────────────────────
-
-struct DefaultRow {
-    zero_deposit_id: Uuid,
-    user_id: Uuid,
-    property_id: Option<Uuid>,
-    monthly_rent: f64,
-    requested_deposit_amount: f64,
-    monthly_income: f64,
-    status: String,
-    defaulted_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    days_overdue: f64,
-    outstanding_amount: f64,
-    earliest_due_date: Option<NaiveDate>,
-}
-
 // ─── Service function ────────────────────────────────────────────────────────
 
-/// Fetch all defaulted loans, score them, and return sorted DESC by score.
+/// Fetch all defaulted loans, score them, sort DESC by score, and paginate.
 ///
 /// A single SQL query computes `days_overdue` and `outstanding_amount` via a
 /// LEFT JOIN on `repayment_schedules` — no N+1 queries.
@@ -114,12 +96,17 @@ pub async fn get_prioritized_defaults(
     query: &PrioritizedDefaultsQuery,
     scorer: &dyn DefaultScorer,
 ) -> Result<Vec<PrioritizedDefaultItem>, String> {
-    let limit = query.limit.unwrap_or(50).min(200);
-    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200) as usize;
+    let offset = query.offset.unwrap_or(0).max(0) as usize;
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    // Fetch a large batch (up to limit) so we can score and re-sort in Rust.
-    // For very large datasets (>10 k defaulted loans) this should be paginated
-    // differently, but the table size makes this safe for now.
+    // Fetch matching defaulted loans, then score, sort DESC, and paginate in Rust
+    // so pagination always respects the computed priority order (and any future
+    // model-based `DefaultScorer` implementation).
     let rows = sqlx::query_scalar::<_, serde_json::Value>(
         r#"
         SELECT row_to_json(t) FROM (
@@ -166,16 +153,15 @@ pub async fn get_prioritized_defaults(
             LEFT JOIN repayment_schedules rs
                    ON rs.zero_deposit_id = zd.id
             WHERE zd.is_defaulted = true
+              AND ($1::TEXT IS NULL OR zd.status::TEXT = $1)
             GROUP BY
                 zd.id, zd.user_id, zd.property_id,
                 zd.monthly_rent, zd.requested_deposit_amount, zd.monthly_income,
                 zd.status, zd.defaulted_at, zd.created_at, zd.updated_at
-            LIMIT $1 OFFSET $2
         ) t
         "#,
     )
-    .bind(limit)
-    .bind(offset)
+    .bind(status_filter)
     .fetch_all(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -193,7 +179,12 @@ pub async fn get_prioritized_defaults(
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    Ok(parsed.into_iter().map(|(_, _, item)| item).collect())
+    Ok(parsed
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect())
 }
 
 /// Parse one JSON row from the DB, compute the score, return (score, due_date, item).

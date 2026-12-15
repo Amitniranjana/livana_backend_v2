@@ -30,6 +30,13 @@ pub struct CreateExperimentRequest {
     pub variants: Vec<NudgeVariantConfig>,
 }
 
+/// Request body for updating/toggling an existing experiment.
+#[derive(Debug, Deserialize)]
+pub struct UpdateExperimentRequest {
+    pub is_active: Option<bool>,
+    pub description: Option<String>,
+}
+
 /// Experiment row returned in API responses.
 #[derive(Debug, Serialize)]
 pub struct ExperimentResponse {
@@ -54,6 +61,8 @@ pub struct TenantNudgeStrategy {
     pub timing_offset_hours: i32,
     /// True if the legacy (no-experiment) path was used.
     pub is_legacy: bool,
+    /// How this strategy was chosen: "experiment_ab" | "past_response_heuristic" | "legacy_default"
+    pub selection_reason: String,
 }
 
 // ─── Send nudge ────────────────────────────────────────────────────────────
@@ -67,6 +76,21 @@ pub struct SendNudgeRequest {
     pub zero_deposit_id: Option<Uuid>,
     /// Message content (for push/SMS). Required if channel is sms or push.
     pub message: Option<String>,
+}
+
+/// Result returned when sending a nudge.
+#[derive(Debug, Serialize)]
+pub struct SendNudgeResult {
+    pub log_id: Uuid,
+    pub strategy: TenantNudgeStrategy,
+}
+
+/// Request body for PATCH /api/admin/notifications/nudge/{log_id}/outcome
+#[derive(Debug, Deserialize)]
+pub struct UpdateNudgeOutcomeRequest {
+    /// One of: "delivered" | "opened" | "paid"
+    pub outcome: String,
+    pub paid_at: Option<DateTime<Utc>>,
 }
 
 // ─── Experiment results ────────────────────────────────────────────────────
