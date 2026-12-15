@@ -12,9 +12,12 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 use serde_json::json;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::dtos::loan_risk::{DecisionReason, LoanRiskScoreResponse, ScoreFactor};
+use crate::dtos::loan_risk::{
+    AtRiskLoanItem, AtRiskLoansQuery, DecisionReason, EarlyWarningSignal, LoanRiskScoreResponse,
+    ScoreFactor,
+};
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 
@@ -567,4 +570,551 @@ pub async fn auto_decision_reasons_from_risk(
     }
 
     reasons
+}
+
+// ─── Issue 98: Pre-default Early-Warning Engine (v1 heuristic) ─────────────
+
+/// Inputs for pre-default behavioural scoring of an active (non-defaulted) loan.
+#[derive(Debug, Clone)]
+pub struct PreDefaultInputs {
+    pub monthly_rent: f64,
+    pub monthly_income: f64,
+    pub total_installments: i64,
+    pub paid_installments: i64,
+    pub late_paid_installments: i64,
+    pub overdue_or_missed_count: i64,
+    pub partial_payment_count: i64,
+    pub avg_days_late: f64,
+    pub days_until_next_due: Option<i64>,
+    pub autopay_status: Option<String>,
+    pub underwriting_pod: Option<f64>,
+    pub underwriting_risk_tier: Option<String>,
+    pub bounced_cheque_count: i32,
+    pub unanswered_nudges_48h: i64,
+}
+
+/// Map a pre-default risk score [0.0, 1.0] to an actionable tier.
+pub fn pre_default_risk_level(score: f64) -> &'static str {
+    match score {
+        s if s >= 0.75 => "CRITICAL",
+        s if s >= 0.55 => "HIGH",
+        s if s >= 0.30 => "WATCH",
+        _ => "LOW",
+    }
+}
+
+/// Compute v1 pre-default risk score + early-warning signals.
+///
+/// Designed behind a pure function boundary so a trained ML model (v2) can
+/// replace this heuristic once multi-month repayment history accumulates.
+pub fn compute_pre_default_risk(
+    inputs: &PreDefaultInputs,
+) -> (f64, &'static str, &'static str, Vec<EarlyWarningSignal>) {
+    let mut score: f64 = 0.0;
+    let mut signals: Vec<EarlyWarningSignal> = Vec::new();
+
+    // 1. Overdue / unpaid past-due installments (strongest immediate warning)
+    if inputs.overdue_or_missed_count > 0 {
+        let weight = if inputs.overdue_or_missed_count >= 2 { 0.45 } else { 0.35 };
+        score += weight;
+        signals.push(EarlyWarningSignal {
+            code: "UNPAID_DUE_INSTALLMENT".to_string(),
+            label: "Unpaid past-due installment(s)".to_string(),
+            detail: format!(
+                "{} repayment installment(s) are past due and unpaid before formal default.",
+                inputs.overdue_or_missed_count
+            ),
+            severity: "HIGH".to_string(),
+            weight,
+        });
+    }
+
+    // 2. Historical late payment frequency
+    if inputs.late_paid_installments > 0 {
+        let late_ratio = if inputs.paid_installments > 0 {
+            inputs.late_paid_installments as f64 / inputs.paid_installments as f64
+        } else {
+            1.0
+        };
+        if inputs.late_paid_installments >= 2 || (inputs.paid_installments >= 2 && late_ratio >= 0.5) {
+            let weight = 0.25;
+            score += weight;
+            signals.push(EarlyWarningSignal {
+                code: "REPEATED_LATE_PAYMENTS".to_string(),
+                label: "Repeated late rent payments".to_string(),
+                detail: format!(
+                    "{} of {} paid installments were settled after the due date (avg {:.1} days late).",
+                    inputs.late_paid_installments, inputs.paid_installments, inputs.avg_days_late
+                ),
+                severity: "HIGH".to_string(),
+                weight,
+            });
+        } else {
+            let weight = 0.12;
+            score += weight;
+            signals.push(EarlyWarningSignal {
+                code: "LATE_PAYMENT_TREND".to_string(),
+                label: "Late payment behaviour detected".to_string(),
+                detail: format!(
+                    "{} installment(s) paid late (avg {:.1} days past due date).",
+                    inputs.late_paid_installments, inputs.avg_days_late
+                ),
+                severity: "MEDIUM".to_string(),
+                weight,
+            });
+        }
+    }
+
+    // 3. Partial payment shortfall
+    if inputs.partial_payment_count > 0 {
+        let weight = 0.18;
+        score += weight;
+        signals.push(EarlyWarningSignal {
+            code: "PARTIAL_PAYMENT_PATTERN".to_string(),
+            label: "Partial repayment shortfall".to_string(),
+            detail: format!(
+                "{} installment(s) were paid below the scheduled amount due.",
+                inputs.partial_payment_count
+            ),
+            severity: "MEDIUM".to_string(),
+            weight,
+        });
+    }
+
+    // 4. Failed autopay mandate
+    if inputs.autopay_status.as_deref() == Some("failed") {
+        let weight = 0.20;
+        score += weight;
+        signals.push(EarlyWarningSignal {
+            code: "AUTOPAY_MANDATE_FAILED".to_string(),
+            label: "Autopay mandate failed".to_string(),
+            detail: "Tenant's UPI Autopay / NACH mandate is in failed state, increasing missed-rent risk.".to_string(),
+            severity: "HIGH".to_string(),
+            weight,
+        });
+    }
+
+    // 5. Unresponsive to payment reminder nudges
+    if inputs.unanswered_nudges_48h > 0 {
+        let weight = if inputs.unanswered_nudges_48h >= 2 { 0.12 } else { 0.06 };
+        score += weight;
+        signals.push(EarlyWarningSignal {
+            code: "UNRESPONSIVE_TO_REMINDERS".to_string(),
+            label: "Unresponsive to recent payment nudges".to_string(),
+            detail: format!(
+                "{} reminder nudge(s) sent >48h ago remain without engagement or payment.",
+                inputs.unanswered_nudges_48h
+            ),
+            severity: if inputs.unanswered_nudges_48h >= 2 { "MEDIUM" } else { "LOW" }.to_string(),
+            weight,
+        });
+    }
+
+    // 6. Elevated baseline underwriting risk / bounced cheques
+    let high_underwriting = matches!(
+        inputs.underwriting_risk_tier.as_deref(),
+        Some("HIGH") | Some("VERY_HIGH")
+    ) || inputs.underwriting_pod.unwrap_or(0.0) >= 0.50
+        || inputs.bounced_cheque_count > 0;
+
+    if high_underwriting {
+        let weight = 0.15;
+        score += weight;
+        signals.push(EarlyWarningSignal {
+            code: "ELEVATED_UNDERWRITING_RISK".to_string(),
+            label: "Elevated baseline underwriting risk".to_string(),
+            detail: format!(
+                "Origination risk tier is {} (PoD {:.0}%, {} bounced cheque(s)).",
+                inputs.underwriting_risk_tier.as_deref().unwrap_or("UNKNOWN"),
+                inputs.underwriting_pod.unwrap_or(0.0) * 100.0,
+                inputs.bounced_cheque_count
+            ),
+            severity: "MEDIUM".to_string(),
+            weight,
+        });
+    }
+
+    // 7. Rent-to-income affordability pressure
+    if inputs.monthly_income > 0.0 && inputs.monthly_rent > 0.0 {
+        let rti = inputs.monthly_rent / inputs.monthly_income;
+        if rti > 0.45 {
+            let weight = 0.10;
+            score += weight;
+            signals.push(EarlyWarningSignal {
+                code: "TIGHT_RENT_TO_INCOME".to_string(),
+                label: "High rent-to-income ratio".to_string(),
+                detail: format!(
+                    "Monthly rent consumes {:.0}% of declared monthly income (>45% threshold).",
+                    rti * 100.0
+                ),
+                severity: "LOW".to_string(),
+                weight,
+            });
+        }
+    }
+
+    // 8. Upcoming due date amplification when early-warning signals already exist
+    if let Some(days) = inputs.days_until_next_due {
+        if (0..=5).contains(&days) && score >= 0.12 {
+            let weight = 0.08;
+            score += weight;
+            signals.push(EarlyWarningSignal {
+                code: "UPCOMING_DUE_SOON".to_string(),
+                label: "Installment due within 5 days".to_string(),
+                detail: format!(
+                    "Next rent installment is due in {} day(s) alongside existing risk indicators.",
+                    days
+                ),
+                severity: "MEDIUM".to_string(),
+                weight,
+            });
+        }
+    }
+
+    let final_score = (score.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+    let level = pre_default_risk_level(final_score);
+    let history_points = inputs.paid_installments + inputs.overdue_or_missed_count;
+    let sufficiency = if history_points >= 2 {
+        "sufficient"
+    } else {
+        "insufficient_history"
+    };
+
+    (final_score, level, sufficiency, signals)
+}
+
+/// Result bundle for GET /api/admin/loans/at-risk.
+pub struct AtRiskLoansResult {
+    pub total_evaluated: usize,
+    pub total_flagged: usize,
+    pub insufficient_history_count: usize,
+    pub items: Vec<AtRiskLoanItem>,
+}
+
+/// Evaluate active (non-defaulted) loans and surface tenants likely to miss rent.
+pub async fn get_at_risk_loans(
+    db: &PgPool,
+    query: &AtRiskLoansQuery,
+) -> Result<AtRiskLoansResult, String> {
+    let min_score = query.min_risk_score.unwrap_or(0.30).clamp(0.0, 1.0);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200) as usize;
+    let offset = query.offset.unwrap_or(0).max(0) as usize;
+    let level_filter = query.risk_level.as_deref().map(|s| s.trim().to_uppercase());
+
+    let rows = sqlx::query_scalar::<_, serde_json::Value>(
+        r#"
+        WITH rs_agg AS (
+            SELECT
+                rs.zero_deposit_id,
+                COUNT(*)::BIGINT AS total_installments,
+                COUNT(*) FILTER (WHERE rs.status = 'paid')::BIGINT AS paid_installments,
+                COUNT(*) FILTER (
+                    WHERE rs.status = 'paid'
+                      AND rs.paid_at IS NOT NULL
+                      AND rs.paid_at::date > rs.due_date
+                )::BIGINT AS late_paid_installments,
+                COALESCE(
+                    AVG(GREATEST((rs.paid_at::date - rs.due_date), 0))
+                        FILTER (
+                            WHERE rs.status = 'paid'
+                              AND rs.paid_at IS NOT NULL
+                              AND rs.paid_at::date > rs.due_date
+                        ),
+                    0.0
+                )::FLOAT8 AS avg_days_late,
+                COUNT(*) FILTER (
+                    WHERE rs.status = 'overdue'
+                       OR (rs.status = 'pending' AND rs.due_date < CURRENT_DATE)
+                )::BIGINT AS overdue_or_missed_count,
+                COUNT(*) FILTER (
+                    WHERE rs.status = 'paid'
+                      AND COALESCE(rs.amount_paid, 0) < rs.amount_due
+                )::BIGINT AS partial_payment_count,
+                MIN(rs.due_date) FILTER (WHERE rs.status IN ('pending', 'overdue')) AS next_due_date,
+                (
+                    ARRAY_AGG(rs.amount_due::FLOAT8 ORDER BY rs.due_date ASC)
+                        FILTER (WHERE rs.status IN ('pending', 'overdue'))
+                )[1] AS next_due_amount
+            FROM repayment_schedules rs
+            GROUP BY rs.zero_deposit_id
+        ),
+        am_latest AS (
+            SELECT DISTINCT ON (zero_deposit_id)
+                zero_deposit_id,
+                status::TEXT AS autopay_status
+            FROM autopay_mandates
+            ORDER BY zero_deposit_id, updated_at DESC
+        ),
+        nudge_agg AS (
+            SELECT
+                tenant_id,
+                COUNT(*)::BIGINT AS unanswered_nudges_48h
+            FROM nudge_reminder_logs
+            WHERE outcome = 'pending'
+              AND sent_at >= NOW() - INTERVAL '30 days'
+              AND sent_at < NOW() - INTERVAL '48 hours'
+            GROUP BY tenant_id
+        )
+        SELECT row_to_json(t) FROM (
+            SELECT
+                zd.id AS zero_deposit_id,
+                zd.user_id,
+                zd.property_id,
+                TRIM(CONCAT(u.first_name, ' ', u.last_name)) AS tenant_name,
+                u.email AS tenant_email,
+                u.phone_no AS tenant_phone,
+                zd.status::TEXT AS status,
+                COALESCE(zd.monthly_rent, 0)::FLOAT8 AS monthly_rent,
+                COALESCE(zd.monthly_income, 0)::FLOAT8 AS monthly_income,
+                COALESCE(rs.total_installments, 0) AS total_installments,
+                COALESCE(rs.paid_installments, 0) AS paid_installments,
+                COALESCE(rs.late_paid_installments, 0) AS late_paid_installments,
+                COALESCE(rs.overdue_or_missed_count, 0) AS overdue_or_missed_count,
+                COALESCE(rs.partial_payment_count, 0) AS partial_payment_count,
+                COALESCE(rs.avg_days_late, 0.0)::FLOAT8 AS avg_days_late,
+                rs.next_due_date,
+                rs.next_due_amount,
+                CASE
+                    WHEN rs.next_due_date IS NOT NULL
+                    THEN (rs.next_due_date - CURRENT_DATE)::BIGINT
+                    ELSE NULL
+                END AS days_until_next_due,
+                am.autopay_status,
+                lrs.probability_of_default::FLOAT8 AS underwriting_pod,
+                lrs.risk_tier AS underwriting_risk_tier,
+                COALESCE(lrs.bounced_cheque_count, 0) AS bounced_cheque_count,
+                COALESCE(na.unanswered_nudges_48h, 0) AS unanswered_nudges_48h
+            FROM zero_deposits zd
+            JOIN users u ON u.id = zd.user_id
+            LEFT JOIN rs_agg rs ON rs.zero_deposit_id = zd.id
+            LEFT JOIN am_latest am ON am.zero_deposit_id = zd.id
+            LEFT JOIN loan_risk_scores lrs ON lrs.zero_deposit_id = zd.id
+            LEFT JOIN nudge_agg na ON na.tenant_id = zd.user_id
+            WHERE zd.is_defaulted = false
+              AND zd.status::TEXT IN (
+                  'approved',
+                  'disbursed',
+                  'tokens_issued',
+                  'redemption_in_progress',
+                  'released'
+              )
+        ) t
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let total_evaluated = rows.len();
+    let mut insufficient_history_count = 0usize;
+    let mut flagged: Vec<AtRiskLoanItem> = Vec::new();
+
+    for row in rows {
+        let Some(zero_deposit_id) = row
+            .get("zero_deposit_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        let Some(user_id) = row
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+
+        let inputs = PreDefaultInputs {
+            monthly_rent: row.get("monthly_rent").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            monthly_income: row.get("monthly_income").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            total_installments: row.get("total_installments").and_then(|v| v.as_i64()).unwrap_or(0),
+            paid_installments: row.get("paid_installments").and_then(|v| v.as_i64()).unwrap_or(0),
+            late_paid_installments: row
+                .get("late_paid_installments")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            overdue_or_missed_count: row
+                .get("overdue_or_missed_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            partial_payment_count: row
+                .get("partial_payment_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            avg_days_late: row.get("avg_days_late").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            days_until_next_due: row.get("days_until_next_due").and_then(|v| v.as_i64()),
+            autopay_status: row
+                .get("autopay_status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            underwriting_pod: row.get("underwriting_pod").and_then(|v| v.as_f64()),
+            underwriting_risk_tier: row
+                .get("underwriting_risk_tier")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            bounced_cheque_count: row
+                .get("bounced_cheque_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32,
+            unanswered_nudges_48h: row
+                .get("unanswered_nudges_48h")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        };
+
+        let (score, level, sufficiency, signals) = compute_pre_default_risk(&inputs);
+        if sufficiency == "insufficient_history" {
+            insufficient_history_count += 1;
+        }
+
+        if score < min_score {
+            continue;
+        }
+        if let Some(ref desired) = level_filter {
+            if level != desired {
+                continue;
+            }
+        }
+
+        let item = AtRiskLoanItem {
+            zero_deposit_id,
+            user_id,
+            property_id: row
+                .get("property_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok()),
+            tenant_name: row
+                .get("tenant_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tenant_email: row
+                .get("tenant_email")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            tenant_phone: row
+                .get("tenant_phone")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            status: row
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            monthly_rent: inputs.monthly_rent,
+            monthly_income: inputs.monthly_income,
+            pre_default_risk_score: score,
+            risk_level: level.to_string(),
+            data_sufficiency: sufficiency.to_string(),
+            signals,
+            total_installments: inputs.total_installments,
+            paid_installments: inputs.paid_installments,
+            late_paid_installments: inputs.late_paid_installments,
+            overdue_or_missed_count: inputs.overdue_or_missed_count,
+            partial_payment_count: inputs.partial_payment_count,
+            avg_days_late: (inputs.avg_days_late * 100.0).round() / 100.0,
+            next_due_date: row
+                .get("next_due_date")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<NaiveDate>().ok()),
+            next_due_amount: row.get("next_due_amount").and_then(|v| v.as_f64()),
+            autopay_status: inputs.autopay_status,
+            underwriting_risk_tier: inputs.underwriting_risk_tier,
+            unanswered_nudges_48h: inputs.unanswered_nudges_48h,
+        };
+
+        flagged.push(item);
+    }
+
+    // Highest risk first; tie-break by earliest upcoming/overdue due date
+    flagged.sort_by(|a, b| {
+        b.pre_default_risk_score
+            .partial_cmp(&a.pre_default_risk_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.next_due_date.cmp(&b.next_due_date))
+    });
+
+    let total_flagged = flagged.len();
+    let items: Vec<AtRiskLoanItem> = flagged.into_iter().skip(offset).take(limit).collect();
+
+    Ok(AtRiskLoansResult {
+        total_evaluated,
+        total_flagged,
+        insufficient_history_count,
+        items,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_inputs() -> PreDefaultInputs {
+        PreDefaultInputs {
+            monthly_rent: 20_000.0,
+            monthly_income: 70_000.0,
+            total_installments: 6,
+            paid_installments: 3,
+            late_paid_installments: 0,
+            overdue_or_missed_count: 0,
+            partial_payment_count: 0,
+            avg_days_late: 0.0,
+            days_until_next_due: Some(12),
+            autopay_status: Some("active".to_string()),
+            underwriting_pod: Some(0.15),
+            underwriting_risk_tier: Some("LOW".to_string()),
+            bounced_cheque_count: 0,
+            unanswered_nudges_48h: 0,
+        }
+    }
+
+    #[test]
+    fn clean_tenant_has_zero_pre_default_risk() {
+        let (score, level, sufficiency, signals) = compute_pre_default_risk(&base_inputs());
+        assert_eq!(score, 0.0);
+        assert_eq!(level, "LOW");
+        assert_eq!(sufficiency, "sufficient");
+        assert!(signals.is_empty());
+    }
+
+    #[test]
+    fn repeated_late_payments_and_failed_autopay_flag_high_risk() {
+        let mut inp = base_inputs();
+        inp.late_paid_installments = 2;
+        inp.avg_days_late = 4.5;
+        inp.autopay_status = Some("failed".to_string());
+        inp.days_until_next_due = Some(3);
+
+        let (score, level, _, signals) = compute_pre_default_risk(&inp);
+        // 0.25 (repeated late) + 0.20 (failed autopay) + 0.08 (due soon) = 0.53 -> WATCH/HIGH
+        assert!(score >= 0.50);
+        assert!(matches!(level, "WATCH" | "HIGH"));
+        assert!(signals.iter().any(|s| s.code == "REPEATED_LATE_PAYMENTS"));
+        assert!(signals.iter().any(|s| s.code == "AUTOPAY_MANDATE_FAILED"));
+        assert!(signals.iter().any(|s| s.code == "UPCOMING_DUE_SOON"));
+    }
+
+    #[test]
+    fn overdue_partial_and_unresponsive_reach_critical() {
+        let mut inp = base_inputs();
+        inp.overdue_or_missed_count = 2;
+        inp.partial_payment_count = 1;
+        inp.unanswered_nudges_48h = 2;
+        inp.underwriting_risk_tier = Some("HIGH".to_string());
+
+        let (score, level, _, _) = compute_pre_default_risk(&inp);
+        assert!(score >= 0.75);
+        assert_eq!(level, "CRITICAL");
+    }
+
+    #[test]
+    fn insufficient_history_flagged_when_fewer_than_two_installments() {
+        let mut inp = base_inputs();
+        inp.paid_installments = 1;
+        inp.overdue_or_missed_count = 0;
+
+        let (_, _, sufficiency, _) = compute_pre_default_risk(&inp);
+        assert_eq!(sufficiency, "insufficient_history");
+    }
 }

@@ -87,3 +87,62 @@ pub struct DecisionReasonsPayload {
     #[serde(default)]
     pub decision_reasons: Vec<DecisionReason>,
 }
+
+// ─── Issue 98: Pre-default At-Risk Loans DTOs ──────────────────────────────
+
+/// Query parameters for GET /api/admin/loans/at-risk
+#[derive(Debug, Deserialize)]
+pub struct AtRiskLoansQuery {
+    /// Minimum pre-default risk score (0.0–1.0). Defaults to 0.30.
+    pub min_risk_score: Option<f64>,
+    /// Optional risk level filter: "WATCH" | "HIGH" | "CRITICAL" | "LOW"
+    pub risk_level: Option<String>,
+    /// Page size (default 50, max 200).
+    pub limit: Option<i64>,
+    /// Page offset (default 0).
+    pub offset: Option<i64>,
+}
+
+/// Early-warning behavioural signal contributing to pre-default flagging.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EarlyWarningSignal {
+    pub code: String,
+    pub label: String,
+    pub detail: String,
+    pub severity: String,
+    pub weight: f64,
+}
+
+/// One tenant/loan surfaced by GET /api/admin/loans/at-risk.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AtRiskLoanItem {
+    pub zero_deposit_id: uuid::Uuid,
+    pub user_id: uuid::Uuid,
+    pub property_id: Option<uuid::Uuid>,
+    pub tenant_name: String,
+    pub tenant_email: Option<String>,
+    pub tenant_phone: Option<String>,
+    pub status: String,
+    pub monthly_rent: f64,
+    pub monthly_income: f64,
+
+    /// 0.0 (safe) to 1.0 (very likely to miss upcoming rent)
+    pub pre_default_risk_score: f64,
+    /// "LOW" | "WATCH" | "HIGH" | "CRITICAL"
+    pub risk_level: String,
+    /// "sufficient" (>=2 historical installments) or "insufficient_history"
+    pub data_sufficiency: String,
+    pub signals: Vec<EarlyWarningSignal>,
+
+    pub total_installments: i64,
+    pub paid_installments: i64,
+    pub late_paid_installments: i64,
+    pub overdue_or_missed_count: i64,
+    pub partial_payment_count: i64,
+    pub avg_days_late: f64,
+    pub next_due_date: Option<chrono::NaiveDate>,
+    pub next_due_amount: Option<f64>,
+    pub autopay_status: Option<String>,
+    pub underwriting_risk_tier: Option<String>,
+    pub unanswered_nudges_48h: i64,
+}

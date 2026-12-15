@@ -11,4 +11,3 @@ pub fn admin_files_routes(state: AppState) -> Router<AppState> {
         .route("/api/admin/files/view", get(view_file))
         .route_layer(middleware::from_fn_with_state(state, admin_auth_guard))
 }
-

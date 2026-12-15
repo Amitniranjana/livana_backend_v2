@@ -514,20 +514,36 @@ pub fn collections_routes(state: AppState) -> Router<AppState> {
 // ── Issue 99: Nudge experiment admin endpoints ────────────────────────────────
 pub fn nudge_routes(state: AppState) -> Router<AppState> {
     use crate::handlers::nudge_experiments::{
-        create_experiment, get_experiment_results, send_nudge_reminder,
+        create_experiment, get_experiment_results, list_experiments, preview_tenant_strategy,
+        send_nudge_reminder, update_experiment, update_nudge_outcome,
     };
-    use axum::routing::{get, post};
+    use axum::routing::{get, patch, post};
 
     Router::new()
-        .route("/api/admin/notifications/experiments", post(create_experiment))
+        .route(
+            "/api/admin/notifications/experiments",
+            post(create_experiment).get(list_experiments),
+        )
+        .route(
+            "/api/admin/notifications/experiments/{id}",
+            patch(update_experiment),
+        )
         .route(
             "/api/admin/notifications/experiments/{id}/results",
             get(get_experiment_results),
+        )
+        .route(
+            "/api/admin/notifications/nudge/strategy/{tenant_id}",
+            get(preview_tenant_strategy),
         )
         // System endpoint: send a nudge reminder for a tenant (called by scheduler)
         .route(
             "/api/admin/notifications/nudge",
             post(send_nudge_reminder),
+        )
+        .route(
+            "/api/admin/notifications/nudge/{log_id}/outcome",
+            patch(update_nudge_outcome),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state,

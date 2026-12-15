@@ -118,7 +118,7 @@ pub async fn repayment_webhook(
 
     if is_defaulted {
         match sqlx::query(
-            "UPDATE zero_deposits SET is_defaulted = true, updated_at = NOW() WHERE id = $1"
+            "UPDATE zero_deposits SET is_defaulted = true, defaulted_at = COALESCE(defaulted_at, NOW()), updated_at = NOW() WHERE id = $1"
         )
         .bind(payload.zero_deposit_id)
         .execute(&mut *tx)
@@ -204,6 +204,17 @@ pub async fn repayment_webhook(
 
     if tx.commit().await.is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"success": false, "message": "DB error"})));
+    }
+
+    // Issue 99: best-effort payment attribution for recent reminder nudges
+    if status_enum == RepaymentStatus::Paid {
+        let paid_at = payload.paid_at.unwrap_or_else(chrono::Utc::now);
+        let _ = crate::services::nudge_service::record_payment_nudge_attribution(
+            &app_state.db,
+            payload.zero_deposit_id,
+            paid_at,
+        )
+        .await;
     }
 
     (StatusCode::OK, Json(json!({"success": true})))

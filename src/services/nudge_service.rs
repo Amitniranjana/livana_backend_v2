@@ -13,12 +13,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::dtos::nudge::{
     CreateExperimentRequest, ExperimentResponse, ExperimentResultsResponse,
-    NudgeVariantConfig, TenantNudgeStrategy, VariantResult,
+    NudgeVariantConfig, SendNudgeResult, TenantNudgeStrategy, UpdateExperimentRequest,
+    VariantResult,
 };
 
 // ─── Feature flag ──────────────────────────────────────────────────────────
@@ -77,8 +79,8 @@ pub async fn resolve_nudge_strategy(
     .map_err(|e| e.to_string())?;
 
     let Some(exp) = exp_row else {
-        // No active experiment → legacy path
-        return Ok(legacy_strategy(tenant_id));
+        // No active experiment → check past-response rule-based heuristic, else legacy
+        return resolve_from_past_behavior(db, tenant_id).await;
     };
 
     let experiment_id: Uuid = exp
@@ -93,7 +95,7 @@ pub async fn resolve_nudge_strategy(
         .unwrap_or_default();
 
     if variants.is_empty() {
-        return Ok(legacy_strategy(tenant_id));
+        return resolve_from_past_behavior(db, tenant_id).await;
     }
 
     // Check if assignment already persisted
@@ -144,7 +146,97 @@ pub async fn resolve_nudge_strategy(
         channel: variant.channel,
         timing_offset_hours: variant.timing_offset_hours,
         is_legacy: false,
+        selection_reason: "experiment_ab".to_string(),
     })
+}
+
+/// Historical channel performance stats for a single tenant.
+#[derive(Debug, Clone)]
+pub struct ChannelHistoryStat {
+    pub channel: String,
+    pub sent_count: i64,
+    pub opened_count: i64,
+    pub paid_count: i64,
+    pub avg_paid_within_hours: Option<f64>,
+}
+
+/// Pure rule-based selector: given per-channel historical stats for a tenant,
+/// pick the channel with the strongest payment/open response (requires >= 2 sends
+/// and >= 1 positive outcome), plus a timing offset if average conversion took >24h.
+pub fn choose_channel_from_history(stats: &[ChannelHistoryStat]) -> Option<(String, i32)> {
+    let best = stats
+        .iter()
+        .filter(|s| s.sent_count >= 2 && (s.paid_count > 0 || s.opened_count > 0))
+        .max_by(|a, b| {
+            let score_a =
+                (a.paid_count as f64 * 3.0 + a.opened_count as f64) / a.sent_count as f64;
+            let score_b =
+                (b.paid_count as f64 * 3.0 + b.opened_count as f64) / b.sent_count as f64;
+            score_a
+                .partial_cmp(&score_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.sent_count.cmp(&b.sent_count))
+        })?;
+
+    let timing_offset = match best.avg_paid_within_hours {
+        Some(hrs) if hrs > 24.0 => -24,
+        _ => 0,
+    };
+
+    Some((best.channel.clone(), timing_offset))
+}
+
+/// Resolve personalized channel & timing from the tenant's past nudge response logs.
+async fn resolve_from_past_behavior(
+    db: &PgPool,
+    tenant_id: Uuid,
+) -> Result<TenantNudgeStrategy, String> {
+    let rows = sqlx::query_scalar::<_, serde_json::Value>(
+        r#"
+        SELECT row_to_json(t) FROM (
+            SELECT
+                channel::TEXT AS channel,
+                COUNT(*)::BIGINT AS sent_count,
+                COUNT(*) FILTER (WHERE outcome = 'opened')::BIGINT AS opened_count,
+                COUNT(*) FILTER (WHERE outcome = 'paid')::BIGINT AS paid_count,
+                AVG(paid_within_hours) FILTER (WHERE outcome = 'paid')::FLOAT8 AS avg_paid_within_hours
+            FROM nudge_reminder_logs
+            WHERE tenant_id = $1
+            GROUP BY channel
+        ) t
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let stats: Vec<ChannelHistoryStat> = rows
+        .into_iter()
+        .filter_map(|r| {
+            Some(ChannelHistoryStat {
+                channel: r.get("channel")?.as_str()?.to_string(),
+                sent_count: r.get("sent_count")?.as_i64()?,
+                opened_count: r.get("opened_count").and_then(|v| v.as_i64()).unwrap_or(0),
+                paid_count: r.get("paid_count").and_then(|v| v.as_i64()).unwrap_or(0),
+                avg_paid_within_hours: r.get("avg_paid_within_hours").and_then(|v| v.as_f64()),
+            })
+        })
+        .collect();
+
+    if let Some((channel, timing_offset_hours)) = choose_channel_from_history(&stats) {
+        return Ok(TenantNudgeStrategy {
+            tenant_id,
+            experiment_id: None,
+            variant_key: None,
+            channel,
+            timing_offset_hours,
+            is_legacy: false,
+            selection_reason: "past_response_heuristic".to_string(),
+        });
+    }
+
+    Ok(legacy_strategy(tenant_id))
 }
 
 /// Default strategy: push channel, zero timing offset (existing behavior).
@@ -156,6 +248,7 @@ fn legacy_strategy(tenant_id: Uuid) -> TenantNudgeStrategy {
         channel: "push".to_string(),
         timing_offset_hours: 0,
         is_legacy: true,
+        selection_reason: "legacy_default".to_string(),
     }
 }
 
@@ -164,13 +257,13 @@ fn legacy_strategy(tenant_id: Uuid) -> TenantNudgeStrategy {
 /// Send a reminder nudge to a tenant using the resolved strategy.
 /// Logs the send event to `nudge_reminder_logs`.
 ///
-/// Returns the log row ID.
+/// Returns the log row ID and resolved strategy.
 pub async fn send_nudge_for_tenant(
     db: &PgPool,
     tenant_id: Uuid,
     zero_deposit_id: Option<Uuid>,
     message: Option<&str>,
-) -> Result<Uuid, String> {
+) -> Result<SendNudgeResult, String> {
     let strategy = resolve_nudge_strategy(db, tenant_id).await?;
 
     // ── Dispatch (v1 stub) ────────────────────────────────────────────────
@@ -182,12 +275,13 @@ pub async fn send_nudge_for_tenant(
     // For v1 we log the intent and create the in-app notification.
     let channel = &strategy.channel;
     log::info!(
-        "[nudge] tenant={} experiment={:?} variant={:?} channel={} offset_h={}",
+        "[nudge] tenant={} experiment={:?} variant={:?} channel={} offset_h={} reason={}",
         tenant_id,
         strategy.experiment_id,
         strategy.variant_key,
         channel,
         strategy.timing_offset_hours,
+        strategy.selection_reason,
     );
 
     // For push channel: insert into notifications table (existing path)
@@ -233,10 +327,20 @@ pub async fn send_nudge_for_tenant(
     .await
     .map_err(|e| e.to_string())?;
 
-    Ok(log_id)
+    Ok(SendNudgeResult { log_id, strategy })
 }
 
-// ─── Create experiment ──────────────────────────────────────────────────────
+// ─── Create / List / Update experiments ─────────────────────────────────────
+
+pub fn validate_channel(channel: &str) -> Result<(), String> {
+    match channel {
+        "sms" | "push" | "call" | "email" => Ok(()),
+        other => Err(format!(
+            "Invalid nudge channel '{}'; expected one of sms, push, call, email",
+            other
+        )),
+    }
+}
 
 pub async fn create_experiment(
     db: &PgPool,
@@ -244,6 +348,9 @@ pub async fn create_experiment(
 ) -> Result<ExperimentResponse, String> {
     if req.variants.is_empty() {
         return Err("At least one variant is required".to_string());
+    }
+    for v in &req.variants {
+        validate_channel(&v.channel)?;
     }
 
     let variants_json =
@@ -265,6 +372,157 @@ pub async fn create_experiment(
     .map_err(|e| e.to_string())?;
 
     parse_experiment_row(row)
+}
+
+pub async fn list_experiments(db: &PgPool) -> Result<Vec<ExperimentResponse>, String> {
+    let rows = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT row_to_json(nudge_experiments.*) FROM nudge_experiments ORDER BY created_at DESC",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    rows.into_iter().map(parse_experiment_row).collect()
+}
+
+pub async fn update_experiment(
+    db: &PgPool,
+    experiment_id: Uuid,
+    req: &UpdateExperimentRequest,
+) -> Result<ExperimentResponse, String> {
+    let row = sqlx::query_scalar::<_, serde_json::Value>(
+        r#"
+        UPDATE nudge_experiments
+        SET is_active   = COALESCE($2, is_active),
+            description = COALESCE($3, description),
+            updated_at  = NOW()
+        WHERE id = $1
+        RETURNING row_to_json(nudge_experiments.*)
+        "#,
+    )
+    .bind(experiment_id)
+    .bind(req.is_active)
+    .bind(&req.description)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Experiment not found".to_string())?;
+
+    parse_experiment_row(row)
+}
+
+// ─── Outcome tracking & automatic attribution ────────────────────────────────
+
+pub async fn update_nudge_outcome(
+    db: &PgPool,
+    log_id: Uuid,
+    outcome: &str,
+    paid_at: Option<DateTime<Utc>>,
+) -> Result<(), String> {
+    let normalized = outcome.trim().to_lowercase();
+    if !matches!(normalized.as_str(), "delivered" | "opened" | "paid") {
+        return Err(format!(
+            "Invalid outcome '{}'; expected delivered, opened, or paid",
+            outcome
+        ));
+    }
+
+    let res = if normalized == "paid" {
+        let effective_paid_at = paid_at.unwrap_or_else(Utc::now);
+        sqlx::query(
+            r#"
+            UPDATE nudge_reminder_logs
+            SET outcome = 'paid'::nudge_outcome,
+                outcome_updated_at = NOW(),
+                paid_at = $2,
+                paid_within_hours = GREATEST(
+                    FLOOR(EXTRACT(EPOCH FROM ($2 - sent_at)) / 3600.0)::INT,
+                    0
+                )
+            WHERE id = $1
+            "#,
+        )
+        .bind(log_id)
+        .bind(effective_paid_at)
+        .execute(db)
+        .await
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE nudge_reminder_logs
+            SET outcome = $2::nudge_outcome,
+                outcome_updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(log_id)
+        .bind(&normalized)
+        .execute(db)
+        .await
+    }
+    .map_err(|e| e.to_string())?;
+
+    if res.rows_affected() == 0 {
+        return Err("Nudge log not found".to_string());
+    }
+    Ok(())
+}
+
+/// Best-effort attribution when a repayment webhook confirms payment.
+pub async fn record_payment_nudge_attribution(
+    db: &PgPool,
+    zero_deposit_id: Uuid,
+    paid_at: DateTime<Utc>,
+) -> Result<u64, String> {
+    let res = sqlx::query(
+        r#"
+        UPDATE nudge_reminder_logs
+        SET outcome = 'paid'::nudge_outcome,
+            outcome_updated_at = NOW(),
+            paid_at = $2,
+            paid_within_hours = GREATEST(
+                FLOOR(EXTRACT(EPOCH FROM ($2 - sent_at)) / 3600.0)::INT,
+                0
+            )
+        WHERE zero_deposit_id = $1
+          AND outcome <> 'paid'
+          AND sent_at >= $2 - INTERVAL '7 days'
+          AND sent_at <= $2
+        "#,
+    )
+    .bind(zero_deposit_id)
+    .bind(paid_at)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(res.rows_affected())
+}
+
+/// Best-effort attribution when a tenant marks an in-app payment reminder as read.
+pub async fn record_push_open_attribution(db: &PgPool, user_id: Uuid) -> Result<u64, String> {
+    let res = sqlx::query(
+        r#"
+        UPDATE nudge_reminder_logs
+        SET outcome = 'opened'::nudge_outcome,
+            outcome_updated_at = NOW()
+        WHERE id = (
+            SELECT id FROM nudge_reminder_logs
+            WHERE tenant_id = $1
+              AND channel = 'push'
+              AND outcome IN ('pending', 'delivered')
+              AND sent_at >= NOW() - INTERVAL '7 days'
+            ORDER BY sent_at DESC
+            LIMIT 1
+        )
+        "#,
+    )
+    .bind(user_id)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(res.rows_affected())
 }
 
 fn parse_experiment_row(row: serde_json::Value) -> Result<ExperimentResponse, String> {
@@ -488,5 +746,50 @@ mod tests {
         assert_eq!(strategy.channel, "push");
         assert!(strategy.is_legacy);
         assert!(strategy.experiment_id.is_none());
+        assert_eq!(strategy.selection_reason, "legacy_default");
+    }
+
+    #[test]
+    fn choose_channel_picks_highest_converting_past_channel() {
+        let stats = vec![
+            ChannelHistoryStat {
+                channel: "push".to_string(),
+                sent_count: 4,
+                opened_count: 1,
+                paid_count: 0,
+                avg_paid_within_hours: None,
+            },
+            ChannelHistoryStat {
+                channel: "sms".to_string(),
+                sent_count: 3,
+                opened_count: 1,
+                paid_count: 2,
+                avg_paid_within_hours: Some(30.0),
+            },
+        ];
+
+        let chosen = choose_channel_from_history(&stats);
+        assert_eq!(chosen, Some(("sms".to_string(), -24)));
+    }
+
+    #[test]
+    fn choose_channel_returns_none_with_insufficient_history() {
+        let stats = vec![ChannelHistoryStat {
+            channel: "sms".to_string(),
+            sent_count: 1,
+            opened_count: 1,
+            paid_count: 1,
+            avg_paid_within_hours: Some(4.0),
+        }];
+        assert_eq!(choose_channel_from_history(&stats), None);
+    }
+
+    #[test]
+    fn validate_channel_rejects_unknown_channel() {
+        assert!(validate_channel("sms").is_ok());
+        assert!(validate_channel("push").is_ok());
+        assert!(validate_channel("call").is_ok());
+        assert!(validate_channel("email").is_ok());
+        assert!(validate_channel("pigeon").is_err());
     }
 }

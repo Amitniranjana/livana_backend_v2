@@ -1,5 +1,5 @@
 /// Loan risk + fraud detection routes
-/// Issues 93 / 94 / 95 / 96 / 97
+/// Issues 93 / 94 / 95 / 96 / 97 / 98
 ///
 /// Admin routes (require admin JWT):
 ///   GET  /api/admin/loans/{loan_id}/risk-score         — Issue 93
@@ -8,6 +8,7 @@
 ///   POST /api/admin/loans/{loan_id}/reject             — Issue 95
 ///   GET  /api/admin/loans/fraud-signals                — Issue 96
 ///   GET  /api/admin/loans/velocity-config              — Issue 97 (read-only config)
+///   GET  /api/admin/loans/at-risk                      — Issue 98 (pre-default flagging)
 ///
 /// User/system route:
 ///   POST /api/v1/loans/{loan_id}/bank-statement/analyze  — Issue 94
@@ -20,6 +21,7 @@ use axum::{
 use crate::{
     app_state::AppState,
     handlers::loan_risk::{
+        get_at_risk_loans_handler,
         get_loan_risk_score,
         analyze_bank_statement,
         approve_loan_with_reasons,
@@ -46,6 +48,8 @@ pub fn loan_risk_routes(state: AppState) -> Router<AppState> {
         .route("/api/admin/loans/fraud-signals/scan",          post(trigger_batch_fraud_scan))
         // Issue 97: velocity-config read-only (lets admin UI display current limits)
         .route("/api/admin/loans/velocity-config",             get(get_velocity_config))
+        // Issue 98: pre-default predictive risk flagging (v1 heuristic)
+        .route("/api/admin/loans/at-risk",                     get(get_at_risk_loans_handler))
         .route_layer(middleware::from_fn_with_state(state.clone(), admin_auth_guard));
 
     // System / user-facing routes (no admin auth — called after upload completes)
